@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "declarative",
+  "id": "boxlite-cloud",
+  "name": "BoxLite Cloud for Orca",
+  "version": "0.2.0",
+  "description": "Community beta. Run each workspace in its own BoxLite Cloud microVM over SSH. Stop, restart and delete from Orca. Local helper required. Cloud usage is billed separately.",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "contributes": {
+    "vmRecipes": [
+      {
+        "path": "recipes/cloud.json"
+      }
+    ]
+  },
+  "publisher": "chloebian-cyber",
+  "license": "MIT",
+  "author": {
+    "name": "chloebian-cyber",
+    "url": "https://github.com/chloebian-cyber"
+  }
+}
