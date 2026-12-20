@@ -3,14 +3,17 @@
   "manifestVersion": 2,
   "execution": "declarative",
   "id": "boxlite-cloud",
-  "name": "BoxLite Cloud for Orca",
-  "version": "0.2.0",
-  "description": "Community beta. Run each workspace in its own BoxLite Cloud microVM over SSH. Stop, restart and delete from Orca. Local helper required. Cloud usage is billed separately.",
+  "name": "BoxLite for Orca",
+  "version": "0.3.0",
+  "description": "Run each workspace in a local BoxLite microVM. Continue a reviewed commit on BoxLite Cloud when needed. Local helper required. Cloud usage is billed separately.",
   "engines": {
     "orca": ">=1.4.246"
   },
   "contributes": {
     "vmRecipes": [
+      {
+        "path": "recipes/local.json"
+      },
       {
         "path": "recipes/cloud.json"
       }

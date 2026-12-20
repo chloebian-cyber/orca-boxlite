@@ -1,69 +1,70 @@
-# BoxLite Cloud for Orca
+# BoxLite for Orca
 
-[中文安装说明](README.zh-CN.md) · Community beta 0.2.0 · macOS and Linux · MIT
+[中文安装说明](README.zh-CN.md) · [Download preview ZIP](https://github.com/chloebian-cyber/orca-boxlite/archive/refs/heads/preview/local-to-cloud.zip) · [Community release 0.2.0](https://github.com/chloebian-cyber/orca-boxlite/releases/tag/v0.2.0) · MIT
 
-Choose **BoxLite Cloud** under **Run on** when creating a workspace in Orca. Each new workspace asks BoxLite Cloud for a separate Linux microVM, checks out the commit and branch Orca requested, and returns an SSH connection. Try two branches on the same port without changing either app.
+**Start on your computer. Continue a Git commit on BoxLite Cloud when you need more capacity.** Each Orca workspace gets its own Linux microVM. Local uses the open-source [BoxLite runtime](https://github.com/boxlite-ai/boxlite) on your hardware and requires no Cloud account. Cloud usage is billable. Bring your own model accounts.
 
-This is an independent community plugin. BoxLite Cloud usage is billed to your account. The plugin is free. It includes no cloud credits or model subscription. Test with a small, disposable public repository first.
+This branch is a **0.3.0 development preview**. Local tests used real Git and OpenSSH with a simulated BoxLite CLI. Live validation with Orca Desktop, hardware virtualization and hosted Cloud is pending. Start with a disposable project containing no secrets. The catalog version is Cloud-only. Use a separate test setup if you have active v0.2 workspaces. Both versions have the same plugin ID and separate helper state. Do not load them together or use v0.3 to manage older workspaces.
 
-**Before you start** — The plugin has passed static manifest checks and local tests with real Git and OpenSSH against a simulated BoxLite CLI. Live Orca and hosted BoxLite Cloud testing is pending. Back up your work before removing a workspace. Destroy deletes its remote disk, including unpushed changes.
+## Start locally
 
-## Install in three steps
-
-1. Install [Orca Desktop](https://orca.dev/), [BoxLite CLI](https://docs.boxlite.ai/cloud/quickstart), Python 3.10+, Git and OpenSSH. Use the latest Orca with Cloud VM and provisioned-root recipe support. Your BoxLite CLI must support `ssh --proxy` and `ssh --configure`. Create an API key for a test account in the [BoxLite console](https://app.boxlite.ai/). Check your [usage limits and rates](https://boxlite.ai/pricing).
-2. Unzip this release, open a terminal in the folder containing `orca-plugin.json` and run the following commands. Enter your BoxLite key only at the local CLI prompt. If you already have an authenticated Cloud context called `app`, skip the login line.
+1. Use Apple Silicon macOS or Linux with read/write access to KVM. Install [Orca Desktop](https://orca.dev/), a recent [BoxLite CLI](https://github.com/boxlite-ai/boxlite/blob/main/docs/reference/cli/README.md) with built-in `embedded` and `ssh --proxy`, Python 3.10+, Git and OpenSSH.
+2. Unzip the preview. From the folder containing `orca-plugin.json`, run these commands **on your computer**.
 
    ```sh
-   boxlite --context app auth login --url https://api.boxlite.ai --method api-key
-   python3 -I boxlite_orca.py install --agents both
+   python3 -I boxlite_orca.py install
    python3 -I boxlite_orca.py doctor
    ```
 
-   Setup checks the CLI and saved login, then installs the helper in `~/.local/share/boxlite-orca`. It creates no VMs. The `both` setting installs the Codex and Claude Code CLIs via npm **inside each new VM**. Choose `--agents codex`, `--agents claude`, or omit the flag for a plain Node.js and Git environment. Sign into each agent inside the VM. Use only accounts you are authorized to use.
-3. In Orca, open **Settings → Plugins → ⋯ → Development folders** and select the unzipped folder with `orca-plugin.json`. Review the recipe permissions, enable the plugin and turn on **Settings → Experimental → Cloud VM**. If you installed the plugin through the community catalog, use the same helper version and skip the development folder. Do not load both copies.
+   Install and doctor check the local CLI without provisioning a VM. Optional flags `--agents codex`, `--agents claude` or `--agents both` install your choice of agent CLIs via npm inside each new VM. Sign in to each agent separately.
+3. In Orca, open **Settings → Plugins → ⋯ → Development folders**, select the extracted folder, review the commands and enable the plugin. Enable **Settings → Experimental → Cloud VM** to see the VM choices.
+4. Open a local clone with a GitHub remote so Orca can identify the project. Select a base commit present on your computer, enter a new branch name, and choose **New workspace → Run on → BoxLite Local**. Check the SSH fingerprint against the setup message. Run `git status -sb` and `git rev-parse HEAD` inside the workspace.
 
-## First run
+Local uses a separate BoxLite home and an explicit embedded context. A missing local runtime never triggers automatic Cloud fallback. The guest gets a shallow copy of one committed tree. Uncommitted host work stays on your computer. Local VMs may access the network, including for image and package downloads. Stop local VMs manually.
 
-- Open a local clone of a public GitHub repository. Choose a published base commit and a new branch name, then **New workspace → Run on → BoxLite Cloud**. Creating a VM uses your Cloud balance. Check the SSH fingerprint shown by the setup process before trusting the host.
-- Inside the new terminal, run `git status -sb` and `git rev-parse HEAD`. Check the selected branch and commit. Test connections on a second workspace if your account allows two running boxes.
-- To see which boxes belong to the plugin, run `python3 -I boxlite_orca.py list` from the unpacked folder on your computer. The list is a local record. Check the Cloud console for actual running status and cost.
-- **Suspend VM** stops processes and retains the disk. **Resume VM** reconnects to the same disk and checks the repo. Restart dev servers and background tasks yourself. **Destroy** deletes the box. Save changes elsewhere first. Verify deletion in the console.
+## Continue on Cloud
 
-### Optional public app link
+| Step | Where | What happens |
+| --- | --- | --- |
+| 1. Commit | Local VM terminal | Commit the changes you intend to keep. Resolve uncommitted or untracked files. Ignored files stay behind. |
+| 2. Save | Host, plugin folder | Run `python3 -I boxlite_orca.py handoff`. A new host branch preserves the Local VM commits. No push, merge or Cloud upload. |
+| 3. Review | Host | Review the full tracked tree and tip commit metadata. Sign in to Cloud. Run the generated approval command only if the data and charges are acceptable. |
+| 4. Launch | Original host project in Orca | Choose the new handoff branch as the base and a different new branch name. Select **Run on → BoxLite Cloud**. This is the billable step. |
 
-Start a web app on `0.0.0.0:3000` in the VM. On your computer, replace LOCAL_ID with the first column from `list`. Anyone with the public link can reach the web app. Never expose private files, unlocked admin consoles or credentials.
+If there are several local workspaces, run `python3 -I boxlite_orca.py list`, then `python3 -I boxlite_orca.py handoff WORKSPACE_ID` using the first column. Handoff imports the local guest commits since the original base into a new host branch named `boxlite/handoff-…`. It leaves your current branch, index and files in place. The original checkout must still exist at its original location. The new branch stays local unless you push it yourself.
 
-```sh
-python3 -I boxlite_orca.py preview LOCAL_ID 3000 --public
-python3 -I boxlite_orca.py revoke LOCAL_ID 3000
-```
-
-The second command closes that link. Closing the preview does not stop the VM.
-
-### Private or local repositories
-
-By default the VM fetches a public GitHub URL without credentials. For a private or unpublished commit, authorize a specific **local folder** only after checking its contents and your data-sharing permissions.
+Before approval, verify the [Cloud account](https://app.boxlite.ai/), [rates](https://boxlite.ai/pricing) and project permissions. Tracked secrets, even unchanged ones, travel with the selected tree. Filename hints cannot detect every secret. Enter your API key only at the local CLI prompt. If already signed into the app context, skip login.
 
 ```sh
-python3 -I boxlite_orca.py allow-snapshot /absolute/path/to/project
+boxlite --context app auth login --url https://api.boxlite.ai --method api-key
+python3 -I boxlite_orca.py doctor --cloud
 ```
 
-New workspaces for that folder upload one committed Git tree and its commit metadata to your Cloud VM via SSH. This includes **all tracked files in the selected commit**, even committed secrets. No earlier history or uncommitted files are copied. The limit is 80 MiB of uncompressed Git objects. The checkout is shallow. Git LFS payloads, submodule content, SHA-256 repositories and Windows hosts are outside this beta. Git push requires separate authorization in the guest.
+Use the exact `approve` line printed by handoff. It authorizes one Cloud create attempt for this branch, repository, full commit and context name for 30 minutes. Approval itself neither provisions nor uploads. The printed `cancel` command revokes an unused permission while retaining the local branch. The context name is not a unique account identifier. Do not switch the account, organization or space behind a configured context while using it.
 
-To disable future uploads use `python3 -I boxlite_orca.py deny-snapshot /absolute/path/to/project`. This does not erase prior copies. Remove the cloud VM separately when finished.
+Refresh the host project if Orca does not show the branch. Use the original host repo, not the VM checkout. Confirm that `git rev-parse HEAD` inside Cloud matches the printed commit. Only the tip commit and its tracked files are copied over SSH. The Local VM remains yours. Reinstall dependencies and restart processes. There is no live disk, memory, login, agent session or full history migration. A failed create can consume the permission. Inspect your resources before repeating handoff.
 
-### Defaults and recovery
+## Operations and recovery
 
-- Default VM request uses `node:22-bookworm`, 1 vCPU, 2 GiB RAM and 10 GiB disk. Inbound access is enabled for the SSH tunnel. Setup creates a unique host and client SSH key pair per VM. The client private key stays on your machine. The SSH host private key goes to the BoxLite SSH service. Keep the local helper directory private.
-- Idle stop defaults to 60 minutes. Use `install --idle 120 --agents both` to change it for future VMs. An unattended job may be stopped even when it is still computing. Stopped disks incur charges. There is no timed deletion by default. See [BoxLite lifecycle](https://docs.boxlite.ai/cloud/box-lifecycle).
-- Advanced users can run `install --checkpoint NAME` to inherit a prepared Cloud checkpoint's tools, network and lifecycle settings. It must support SSH, inbound access, Git, a writable /workspace, and have no existing /workspace/orca directory. Choose a clean checkpoint with no credentials or user data. Use a trusted source.
-- If setup fails, run `doctor` and `boxlite --context app auth status`. Check quotas, agent installation and CLI version. Re-run install after moving Python or the BoxLite CLI. Do not switch the Cloud account behind a named context while it owns a workspace.
-- If creation was interrupted, look for the exact random `orca-…` name in the console. The helper checks both the stored ID and box name before removal. If needed, use `python3 -I boxlite_orca.py remove LOCAL_ID --confirm CLOUD_NAME` **only for a disposable box you have verified**. For a resource already deleted in the console, `forget LOCAL_ID --confirm CLOUD_NAME` removes its local record and keys only.
-- Before uninstalling, back up your changes and destroy all plugin VMs. Check the console. Then remove the plugin in Orca and the dedicated local helper folder. Deleting local files alone never cancels Cloud billing.
-- The helper does not send usage analytics. BoxLite, GitHub, npm and your selected agents operate under their own terms. For bugs share OS and CLI versions plus the failing step. Redact API keys, private URLs and credentials.
+- Both targets request Node.js 22 on Debian, 1 vCPU, 2 GiB RAM and 10 GiB disk by default. SSH uses per-instance client and host keys and a CLI proxy. The client private key stays on your computer. The host private key is supplied to the VM SSH service. Local boxes use a private runtime home under `~/.local/share/boxlite-orca-v3/runtime`. The helper stores local state and keys in `~/.local/share/boxlite-orca-v3`. Never share this folder.
+- Inspect local inventory with `boxlite --home "$HOME/.local/share/boxlite-orca-v3/runtime" --context embedded list -a`. Inspect actual Cloud resources in the console. The helper's list reports local records only. Standard Cloud boxes request idle stop after 60 minutes by default. You can adjust this with `install --idle 120`. Idle detection can interrupt long jobs. Stopped Cloud disks still incur storage charges. Local uses no Cloud idle timer.
+- Suspend retains the disk. Resume reconnects to the same disk. Restart development servers and jobs manually. Back up your work before destroying a workspace. Destroy deletes that VM including unpushed files. Uninstalling the plugin does not stop VMs or Cloud billing. Verify cleanup before removing the helper directory.
+- In case of interrupted creation, check the recorded random box name in the correct context. The helper verifies the returned name and stored ID before removal. For a verified disposable box, run `python3 -I boxlite_orca.py remove WORKSPACE_ID --confirm BOX_NAME`. Only if already removed, use `forget WORKSPACE_ID --confirm BOX_NAME` to discard local keys and records.
+- Snapshots support SHA-1 repos and at most 80 MiB of uncompressed Git objects. Guest-to-host packs are also capped at 80 MiB. Git LFS payloads, submodule contents and Windows hosts are outside this preview. A host GitHub remote is recommended for Orca project identity. Git push from a guest needs separate authorization.
+- Direct Cloud starts are off by default. To enable new paid Cloud workspaces without a handoff, sign in first and explicitly run `python3 -I boxlite_orca.py install --enable-cloud`. Run ordinary install again to disable direct starts. Previously approved handoffs, existing VMs and folder grants are independent. Direct mode normally fetches public GitHub commits. Opt in to repeated uploads of any selected committed tree in a trusted folder with `allow-snapshot /absolute/path`. Use `deny-snapshot /absolute/path` to revoke this folder grant. This does not cancel handoffs or remove prior copies.
+- Advanced direct starts support `install --enable-cloud --checkpoint NAME` for a trusted, credential-free Cloud checkpoint prepared with Git, writable /workspace, no /workspace/orca directory, SSH and inbound access. The checkpoint controls lifecycle settings. Reinstall without a checkpoint before a handoff.
+- Optional Cloud preview links are public. Start a test server on `0.0.0.0:3000` in the guest, then run `python3 -I boxlite_orca.py preview WORKSPACE_ID 3000 --public` on your computer. Anyone with the link can reach the app. Never expose credentials, confidential material or unlocked admin surfaces. Use `python3 -I boxlite_orca.py revoke WORKSPACE_ID 3000` to close it. Closing a link leaves the VM running.
+- No usage analytics are sent by the helper. Keep credentials, private URLs and keys out of issue reports.
 
-## Development
+## Verification
 
-Run `python3 -B -m unittest discover -s tests -v` offline. With Orca installed, run `orca plugin validate .` or `orca-ide plugin validate .` on Linux. See [Orca plugin publishing](https://orca.dev/docs/plugins/publish), [Cloud VMs](https://orca.dev/docs/ways-to-run) and [BoxLite Cloud SSH](https://docs.boxlite.ai/cloud/ssh).
+```sh
+python3 -B -m unittest discover -s tests -v
+python3 -B tests/integration.py
+```
 
-[MIT license](LICENSE)
+The second command needs a non-root Linux user with local OpenSSH client and server binaries and Git. It uses temporary keys, a disposable HOME, stdio-only SSH and a fake BoxLite CLI. It does not use Cloud credits. On a machine with Orca installed, also run `orca plugin validate .` or `orca-ide plugin validate .` on Linux.
+
+For a live smoke test, commit a file in Local, note its commit, run handoff, verify the host branch without switching to it, then approve a disposable Cloud run only if authorized. Check the file and commit on Cloud, suspend and resume, destroy Cloud, and verify the Local VM still has the file before cleaning it up. Confirm the final Cloud bill and both inventories.
+
+[Orca workspaces](https://orca.dev/docs/ways-to-run) · [BoxLite CLI](https://github.com/boxlite-ai/boxlite/blob/main/docs/reference/cli/README.md) · [MIT license](LICENSE)

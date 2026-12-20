@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import resource
 import secrets
 import shlex
 import shutil
@@ -22,9 +24,12 @@ import subprocess as sp
 import tempfile
 import time
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
+EMBEDDED = "embedded"
+TRANSFER = re.compile(r"boxlite/handoff-[a-f0-9]{16}")
+TTL = 30 * 60
 HOME = Path.home()
-ROOT = HOME / ".local" / "share" / "boxlite-orca"
+ROOT = HOME / ".local" / "share" / "boxlite-orca-v3"
 STATE = ROOT / "instances"
 CONFIG = ROOT / "settings.json"
 API = "https://api.boxlite.ai"
@@ -98,12 +103,17 @@ def executable(cmd):
     return os.path.abspath(loc)
 
 
-def run(cmd, label, *, timeout=120, data=None, stdout=sp.PIPE, missing=False):
+def limit_output():
+    resource.setrlimit(resource.RLIMIT_FSIZE,(MAX_PACK,MAX_PACK))
+
+
+def run(cmd, label, *, timeout=120, data=None, stdout=sp.PIPE, missing=False, bounded=False):
     try:
         p = sp.run(list(map(str,cmd)),input=data, stdin=sp.DEVNULL if data is None else None,
-                   cwd=ROOT,env=ENV,stdout=stdout,stderr=sp.PIPE,timeout=timeout)
+                   cwd=ROOT,env=ENV,stdout=stdout,stderr=sp.PIPE,timeout=timeout,
+                   preexec_fn=limit_output if bounded else None)
     except sp.TimeoutExpired:
-        raise Error(f"{label} timed out. Check the BoxLite console before retrying.") from None
+        raise Error(f"{label} timed out. Inspect the box before retrying.") from None
     if p.returncode:
         msg = p.stderr.decode("utf8","replace").lower()
         if missing and "no such box:" in msg:
@@ -135,22 +145,43 @@ def settings():
     require(CONFIG.is_file(),"Run python3 -I boxlite_orca.py install first.")
     cfg = read(CONFIG)
     require(cfg["version"] == VERSION, "Run install again using this version.")
-    require(re.fullmatch(SAFE,cfg["context"]), "Invalid context.")
+    require(re.fullmatch(SAFE,cfg["context"]) and cfg["context"]!=EMBEDDED, "Invalid Cloud context.")
     require(os.path.isabs(cfg["cli"]) and os.access(cfg["cli"],os.X_OK),
             "BoxLite CLI moved. Re-run install.")
     return cfg
 
 
+def command(cfg, *args):
+    base=[cfg["cli"]]
+    if cfg["context"]==EMBEDDED:
+        # Some older CLI installations have a remote login named "embedded".
+        # Never consult the normal home or a stored remote profile for local work.
+        home=folder(ROOT/"runtime")
+        require(not os.path.lexists(home/"credentials.toml"),
+                "Unexpected credentials in the local runtime directory. Refusing to use it.")
+        base.extend(["--home",str(home)])
+    return [*base, "--context",cfg["context"],*args]
+
+
 def cli(cfg,*args,**kw):
-    return text([cfg["cli"],"--context",cfg["context"],*args],
+    return text(command(cfg,*args),
                 "boxlite "+" ".join(args[:1]), **kw)
 
 
 def login(cfg):
+    if cfg["context"]==EMBEDDED:
+        endpoints=cli(cfg,"context","ls",timeout=15)
+        require(re.search(r"(?m)^embedded[ ]+\*[ ]+embedded[ ]*$",endpoints),
+                "Cannot verify the embedded runtime. Update the BoxLite CLI.")
+        return
     output=cli(cfg,"auth","status",timeout=25)
     require(re.search(r"(?im)^Logged in to:\s*https://api\.boxlite\.ai/?\s*$",output),
             "Use a saved BoxLite Cloud login. Run boxlite --context "+cfg["context"]
             +" auth login --url "+API+" --method api-key")
+
+
+def local_config(cfg):
+    return {**cfg,"context":EMBEDDED,"checkpoint":""}
 
 
 def check(cfg):
@@ -165,22 +196,31 @@ def check(cfg):
         info=cli(cfg,sub,"--help",timeout=15)
         absent=[flag for flag in required if flag not in info]
         require(not absent, "Upgrade BoxLite CLI. Missing "+sub+" option(s) "+", ".join(absent))
-    print(f"BoxLite for Orca {VERSION} · CLI flags and saved Cloud context OK. No VM created.")
+    print(f"BoxLite for Orca {VERSION} · CLI and {cfg['context']} context OK. No VM created.")
+    if cfg["context"]==EMBEDDED:
+        if sys.platform.startswith("linux") and not os.access("/dev/kvm",os.R_OK|os.W_OK):
+            log("This Linux host lacks access to /dev/kvm. Use a KVM-enabled host for Local.")
+        elif sys.platform=="darwin" and platform.machine()!="arm64":
+            log("BoxLite Local requires Apple Silicon and an ARM64 CLI on macOS.")
 
 
 def install(a):
-    require(re.fullmatch(SAFE,a.context), "Use a simple context name, e.g. app.")
+    require(re.fullmatch(SAFE,a.context) and a.context!=EMBEDDED, "Use a Cloud context name, e.g. app.")
     require(not a.checkpoint or re.fullmatch(SAFE,a.checkpoint),"Invalid checkpoint ID or name.")
     require(not a.checkpoint or a.agents=="none","Use agents already installed in your checkpoint.")
     cfg={"version":VERSION,"context":a.context,"cli":executable("boxlite"),
-         "agents":a.agents,"checkpoint":a.checkpoint,"idle":a.idle}
-    check(cfg)
+         "agents":a.agents,"checkpoint":a.checkpoint,"idle":a.idle,"direct":a.enable_cloud}
+    check(local_config(cfg))
+    if cfg["direct"]:
+        check(cfg)
     write(ROOT/"bridge.py", Path(__file__).read_bytes())
-    line='#!/bin/sh\nexec '+shlex.quote(sys.executable)+' -I -B "$HOME/.local/share/boxlite-orca/bridge.py" "$@"\n'
+    line='#!/bin/sh\nexec '+shlex.quote(sys.executable)+' -I -B "$HOME/.local/share/boxlite-orca-v3/bridge.py" "$@"\n'
     write(ROOT/"run",line.encode())
     write(CONFIG,cfg)
     print("Helper installed. Open the folder containing orca-plugin.json in Orca → Plugins → Development folders.")
-    print("Each new workspace is billable. No model credentials are copied.")
+    print("BoxLite Local uses your computer. No Cloud account required.")
+    print("Direct Cloud creation enabled (billable)." if cfg["direct"] else
+          "Cloud creation requires one approved handoff. No automatic fallback.")
 
 
 def git(repo,*args,**kw):
@@ -230,7 +270,12 @@ def valid_branch(repo, value):
     return value
 
 
-def plan():
+def identity(path):
+    path=Path(path)
+    return {"repo":str(path),"device":path.stat().st_dev,"inode":path.stat().st_ino}
+
+
+def plan(embedded=False):
     env=os.environ
     require(env.get("ORCA_RECIPE_RESULT_SCHEMA_VERSION")=="2",
             "This plugin requires Orca provisioned-root support (result version 2). Update Orca.")
@@ -249,10 +294,14 @@ def plan():
             raw=""
     url=public_url(raw)
     file=permission(path)
-    local=False
-    if file.exists():
+    source=ref.removeprefix("refs/heads/")
+    transfer=source if TRANSFER.fullmatch(source) and not embedded else ""
+    if not embedded and source.startswith("boxlite/handoff-"):
+        require(transfer,"Invalid handoff branch.")
+    local=embedded or bool(transfer)
+    if not local and file.exists():
         allowed=read(file)
-        local=(allowed=={"repo":str(path),"device":path.stat().st_dev,"inode":path.stat().st_ino})
+        local=(allowed==identity(path))
         require(local,"Local project was replaced. Reauthorize the folder before using it.")
     require(url or local, "Choose a public GitHub project or opt into local committed snapshots for this folder.")
     if ref.startswith("refs/remotes/origin/"):
@@ -264,7 +313,7 @@ def plan():
     if not re.fullmatch(SHA,ref):
         require(not ref.startswith("-") and len(ref.encode())<=300, "Invalid ref.")
         git(path,"check-ref-format",ref if ref.startswith("refs/") else "refs/heads/"+ref)
-    return {"head":head,"branch":branch,"repo":str(path),"url":url,"ref":ref,"local":local}
+    return {"head":head,"branch":branch,"repo":str(path),"url":url,"ref":ref,"local":local,"transfer":transfer}
 
 
 def snapshot(p, tmp):
@@ -296,6 +345,7 @@ def loc(key):
 
 @contextlib.contextmanager
 def lock(key):
+    require(re.fullmatch(r"[a-f0-9]{32}",key),"Invalid local ID.")
     f=folder(ROOT/"locks")/key
     fd=os.open(f,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     try:
@@ -318,7 +368,9 @@ def record(key):
     s=read(d/"state.json")
     require(s["key"]==key and handle(s["instance"])==key and re.fullmatch(NAME,s["name"])
             and re.fullmatch(SAFE,s["context"]) and (not s["id"] or re.fullmatch(ID,s["id"])),
-            "Local resource record invalid. Check the Cloud console.")
+            "Local resource record invalid. Check the selected BoxLite context.")
+    require(s.get("backend") in ("local","cloud") and
+            (s["backend"]=="local")== (s["context"]==EMBEDDED), "Invalid backend record.")
     return s
 
 
@@ -352,7 +404,7 @@ def start(cfg,s,state):
         if inspect(cfg,s)=="running":
             return
         time.sleep(1)
-    raise Error("VM did not become ready. Check the console.")
+    raise Error("VM did not become ready. Check the selected BoxLite context.")
 
 
 def host(s):
@@ -375,13 +427,14 @@ def proxy(key):
     cfg=settings()
     # No tokens in the command string. The CLI uses its stored login.
     os.chdir(ROOT)
-    os.execve(cfg["cli"],[cfg["cli"],"--context",s["context"],"ssh","--proxy",s["id"]],ENV)
+    cfg["context"]=s["context"]
+    os.execve(cfg["cli"],command(cfg,"ssh","--proxy",s["id"]),ENV)
 
 
 def seed_keys(s):
     d=loc(s["key"])
     for k in ("client","host"):
-        run([executable("ssh-keygen"),"-q","-t","ed25519","-C","boxlite-orca","-N","","-f",d/k],
+        run([executable("ssh-keygen"),"-q","-t","ed25519","-C","boxlite-orca-v3","-N","","-f",d/k],
             "local SSH key generation")
     pub=(d/"host.pub").read_text().split()[:2]
     require(len(pub)==2 and pub[0]=="ssh-ed25519","Missing SSH host public key.")
@@ -412,7 +465,7 @@ def setup_ssh(cfg,s,first):
     log("Verify this host fingerprint in Orca:",fp)
 
 
-def ssh(s,command,label,*,data=None,timeout=150):
+def ssh(s,command,label,*,data=None,timeout=150,stdout=sp.PIPE,bounded=False):
     t=target(s)
     kh=private(loc(s["key"])/"known_hosts")
     require('"' not in str(kh) and '\\' not in str(kh),"Unsupported home path.")
@@ -421,7 +474,116 @@ def ssh(s,command,label,*,data=None,timeout=150):
         "-o","StrictHostKeyChecking=yes","-o",'UserKnownHostsFile="'+str(kh)+'"',
         "-o","GlobalKnownHostsFile=/dev/null","-o","ConnectTimeout=35",
         "-o","ProxyCommand="+t["proxyCommand"],"-p","22","box@"+t["host"],command],
-        label,timeout=timeout,data=data)
+        label,timeout=timeout,data=data,stdout=stdout,bounded=bounded)
+
+
+def ticket(branch):
+    require(TRANSFER.fullmatch(branch),"Expected a branch printed by handoff.")
+    return folder(ROOT/"handoffs")/(branch.split("/")[1]+".json")
+
+
+def pinned(path, branch, sha):
+    require(re.fullmatch(SHA,sha),"Invalid transfer commit.")
+    current=git(path,"rev-parse","--verify","refs/heads/"+branch+"^{commit}").decode().strip()
+    require(current==sha,"Handoff branch changed. Prepare a new handoff.")
+
+
+def review_tree(path,sha):
+    names=git(path,"ls-tree","-r","-z","--name-only",sha).split(b"\0")[:-1]
+    print(f"Cloud copy would include {len(names)} tracked paths and the tip commit metadata.")
+    flagged=[n for n in names if re.search(
+        rb"(?i)(?:^|/)(?:\.env(?:\.[^/]*)?|id_(?:rsa|ed25519)|\.npmrc|\.netrc|credentials(?:\.json)?|[^/]*\.(?:key|pem|p12|pfx))$",n)]
+    if flagged:
+        print("REVIEW potentially sensitive tracked files before granting access:")
+        for name in flagged[:12]:
+            print(" ",ascii(os.fsdecode(name)))
+    print("Check for other secrets too. This filename check cannot detect all sensitive data.")
+
+
+def handoff(s):
+    # Only import commits into a new branch. Never check out, push or merge on the host.
+    path=repo_root(s["source"]["repo"])
+    require(identity(path)==s["source"],"Local project was moved or replaced.")
+    base=s["head"]
+    require(re.fullmatch(SHA,base),"Invalid starting commit.")
+    require(git(path,"cat-file","-t",base).strip()==b"commit","Starting commit missing on host.")
+    prefix="set -eu; cd "+shlex.quote(PROJECT)+"; export GIT_NO_REPLACE_OBJECTS=1; "
+    status=ssh(s,prefix+"git status --porcelain --untracked-files=normal",
+               "Check local changes")
+    require(not status,"Commit or remove outstanding changes inside BoxLite Local first. Nothing uploaded.")
+    sha=ssh(s,prefix+"git rev-parse --verify HEAD^{commit}","Read local HEAD").decode().strip()
+    require(re.fullmatch(SHA,sha),"Invalid local HEAD.")
+    if sha!=base:
+        # Send only commits after the trusted base from the guest to the host.
+        # The subsequent host-to-Cloud snapshot contains just one tree.
+        with tempfile.TemporaryFile(dir=ROOT) as buf:
+            cmd=(prefix+"git merge-base --is-ancestor "+base+" "+sha+"; "
+                 +"printf '%s\\n' "+sha+" ^"+base+" | git pack-objects --stdout --quiet --revs")
+            ssh(s,cmd,"Export local commits (max 80 MiB)",timeout=300,stdout=buf,bounded=True)
+            require(0<buf.tell()<=MAX_PACK,"Invalid or oversized local pack.")
+            buf.seek(0)
+            git(path,"index-pack","--stdin","--strict","--max-input-size="+str(MAX_PACK),
+                data=buf.read(MAX_PACK+1), timeout=300)
+        require(git(path,"cat-file","-t",sha).strip()==b"commit","Expected a Git commit.")
+        git(path,"merge-base","--is-ancestor",base,sha)
+    branch="boxlite/handoff-"+secrets.token_hex(8)
+    file=ticket(branch)
+    require(not file.exists(),"Handoff conflict. Run handoff again.")
+    git(path,"update-ref","refs/heads/"+branch,sha,"0"*40)
+    write(file,{"source":s["source"],"branch":branch,"head":sha,"base":base,"status":"prepared"})
+    print("Saved only on this computer. No Cloud VM or upload.")
+    print("Branch:",branch)
+    print("Commit:",sha)
+    review_tree(path,sha)
+    print("Review the entire tracked tree, including unchanged files and commit metadata.")
+    print("Review changes: git -C",shlex.quote(str(path)),"diff --stat",base,sha)
+    print("After review, log into your Cloud context, then approve one billable copy:")
+    print("python3 -I boxlite_orca.py approve",branch,sha,"--accept-billing")
+    print("To discard the permission: python3 -I boxlite_orca.py cancel",branch)
+
+
+def approve(a):
+    file=ticket(a.branch)
+    with lock(handle("handoff:"+a.branch)):
+        require(file.is_file(),"Handoff missing, canceled or already used.")
+        item=read(file)
+        if a.command=="cancel":
+            file.unlink()
+            print("Permission canceled. Local branch and running VMs unchanged.")
+            return
+        require(a.accept_billing,"Cloud usage is billable. Confirm with --accept-billing.")
+        require(a.commit==item["head"] and a.branch==item["branch"],"Wrong handoff commit.")
+        path=repo_root(item["source"]["repo"])
+        require(identity(path)==item["source"],"Repository identity changed.")
+        pinned(path,a.branch,a.commit)
+        review_tree(path,a.commit)
+        cfg=settings()
+        require(not cfg["checkpoint"],"Use a clean standard Cloud image for handoff. Reinstall without --checkpoint.")
+        check(cfg)
+        item.update(status="approved",context=cfg["context"],expires=time.time()+TTL)
+        write(file,item)
+        print("Approved for one billable Cloud creation within 30 minutes. No VM or upload yet.")
+        print("In Orca use the original project, choose base",a.branch,
+              "and a NEW branch name, then Run on → BoxLite Cloud.")
+
+
+def consume(cfg,p):
+    branch=p["transfer"]
+    file=ticket(branch)
+    with lock(handle("handoff:"+branch)):
+        require(file.is_file(),"Handoff missing, canceled or already used.")
+        item=read(file)
+        require(item["status"]=="approved" and item["branch"]==branch,
+                "Review and approve the handoff before choosing Cloud.")
+        now=time.time()
+        require(now<item["expires"]<=now+TTL,"Approval expired. Approve again.")
+        require(item["context"]==cfg["context"] and not cfg["checkpoint"],
+                "Cloud settings changed. Approve again.")
+        require(item["source"]==identity(p["repo"]) and item["head"]==p["head"],
+                "Repository or commit mismatch. No VM created.")
+        pinned(p["repo"],branch,p["head"])
+        # Consume before requesting a resource so concurrent calls and retries cannot double-charge.
+        file.unlink()
 
 
 def initialize(s,p,pack,cfg):
@@ -458,7 +620,7 @@ def initialize(s,p,pack,cfg):
 def result(s):
     return {"schemaVersion":2,"checkoutMode":"provisioned-root",
             "connection":{"type":"ssh","target":target(s),"projectRoot":PROJECT},
-            "userData":{"provider":"boxlite-cloud","resourceId":s["id"],"localId":s["key"]}}
+            "userData":{"provider":"boxlite-"+s.get("backend","cloud"),"resourceId":s["id"],"localId":s["key"]}}
 
 
 def destroy(cfg,s):
@@ -466,7 +628,7 @@ def destroy(cfg,s):
     state=inspect(cfg,s,allow_missing=True)
     if state is None and old!="deleting":
         raise Error("The box cannot be confirmed in this context. Check "+s["name"]+
-                    " in the Cloud console. Kept the local record for recovery.")
+                    " in its original context. Kept the local record for recovery.")
     if state is not None:
         s["phase"]="deleting"
         save(s)
@@ -477,28 +639,36 @@ def destroy(cfg,s):
 
 
 def create(cfg,key,instance,project,recipe):
-    p=plan()
+    embedded=cfg["context"]==EMBEDDED
+    p=plan(embedded)
+    if not embedded and not p["transfer"]:
+        require(cfg["direct"],"Direct Cloud is off. Choose BoxLite Local or select an approved handoff branch.")
+    login(cfg)
     with tempfile.TemporaryDirectory(dir=ROOT) as temp:
         pack=Path(temp)/"commit.pack"
         if p["local"]:
             snapshot(p,pack)
+        if p["transfer"]:
+            consume(cfg,p)
         s={"key":key,"instance":instance,"project":project,"recipe":recipe,"name":"orca-"+secrets.token_hex(10),
-           "context":cfg["context"],"phase":"requesting","id":"","head":p["head"],"branch":p["branch"],
+           "context":cfg["context"],"backend":"local" if embedded else "cloud",
+           "source":identity(p["repo"]),"phase":"requesting","id":"","head":p["head"],"branch":p["branch"],
            "repoKey":hashlib.sha256(os.fsencode(p["repo"])).hexdigest()}
         save(s)
-        log("Creating a billable BoxLite Cloud VM:",s["name"])
+        log("Creating a local microVM:" if embedded else "Creating a billable BoxLite Cloud VM:",s["name"])
         args=["create","--name",s["name"]]
         if cfg["checkpoint"]:
             args+=["--checkpoint",cfg["checkpoint"]]
         else:
-            args+=["--cpus","1","--memory","2048","--disk-size","10","--inbound","enabled",
-                   "--auto-stop",str(cfg["idle"])+"m","--auto-delete","0",
-                   "--entrypoint","sleep","node:22-bookworm","--","infinity"]
+            args+=["--cpus","1","--memory","2048","--disk-size","10","--inbound","enabled"]
+            if not embedded:
+                args+=["--auto-stop",str(cfg["idle"])+"m","--auto-delete","0"]
+            args+=["--entrypoint","sleep","node:22-bookworm","--","infinity"]
         try:
             ident=cli(cfg,*args,timeout=360)
             require(re.fullmatch(ID,ident),"Unrecognized create response.")
         except BaseException:
-            log("Creation unconfirmed. Check the console for",s["name"],
+            log("Creation unconfirmed. Check the selected BoxLite context for",s["name"],
                 "before retrying. Local recovery ID:",key)
             raise
         s.update(id=ident,phase="preparing")
@@ -523,7 +693,8 @@ def create(cfg,key,instance,project,recipe):
             raise
 
 
-def request(mode):
+def request(mode,backend):
+    require(backend in ("local","cloud"),"Choose an explicit workspace target.")
     env=os.environ
     require(env.get("ORCA_VM_MODE",mode)==mode,"Recipe mode mismatch.")
     instance=env.get("ORCA_VM_INSTANCE_ID","")
@@ -544,20 +715,21 @@ def request(mode):
             "Orca project or recipe mismatch.")
     with lock(key):
         cfg=settings()
+        if backend=="local":
+            cfg=local_config(cfg)
         s=record(key)
         if not s:
             if mode=="destroy":
                 log("No owned local entry. Nothing deleted. Check the Cloud console if local records were lost.")
                 return
-            require(mode=="create","Local VM record not found. Check the BoxLite console.")
-            login(cfg)
+            require(mode=="create","VM record not found. Check the selected BoxLite context.")
             return create(cfg,key,instance,project,recipe)
-        require(s["instance"]==instance and s["recipe"]==recipe and
+        require(s["backend"]==backend and s["instance"]==instance and s["recipe"]==recipe and
                 (not project or not s["project"] or s["project"]==project),"Resource ownership mismatch.")
         existing=payload.get("recipeResult")
         if existing:
             meta=existing.get("userData",{})
-            require(meta.get("provider")=="boxlite-cloud" and meta.get("resourceId")==s["id"]
+            require(meta.get("provider")=="boxlite-"+backend and meta.get("resourceId")==s["id"]
                     and meta.get("localId")==key,"Refusing a mismatched resource ID.")
         cfg["context"]=s["context"]
         login(cfg)
@@ -565,7 +737,7 @@ def request(mode):
             return destroy(cfg,s)
         require(s["phase"] in ("ready","stopped"),"Partial setup found. Remove this instance before retrying.")
         if mode=="create":
-            p=plan()
+            p=plan(backend=="local")
             require(p["head"]==s["head"] and p["branch"]==s["branch"]
                     and hashlib.sha256(os.fsencode(p["repo"])).hexdigest()==s["repoKey"],
                     "The VM ID already belongs to another checkout.")
@@ -575,7 +747,8 @@ def request(mode):
                 cli(cfg,"stop",s["id"],timeout=180)
             s["phase"]="stopped"
             save(s)
-            log("Stopped. Disk is retained and billed. Processes will restart on wake.")
+            log("Stopped. Disk retained. Restart your processes after resume." if backend=="local"
+                else "Stopped. Storage is still billed. Restart your processes after resume.")
             return
         start(cfg,s,state)
         setup_ssh(cfg,s,False)
@@ -586,34 +759,47 @@ def request(mode):
 
 
 def listing():
-    print("Local ID                          Last operation   Cloud name                  Context")
+    print("Workspace ID                      Last operation   Box name                    Context    Branch")
     for entry in sorted(STATE.iterdir()):
         if re.fullmatch(r"[a-f0-9]{32}",entry.name):
             s=record(entry.name)
             if s:
-                print(f"{s['key']:<34}{s['phase']:<17}{s['name']:<28}{s['context']}")
+                print(f"{s['key']:<34}{s['phase']:<17}{s['name']:<28}{s['context']:<11}{s['branch']}")
     print("Local records only. Check Cloud for actual usage and billing.")
 
 
 def tool(a):
     key=a.local_id
+    if a.command=="handoff" and key is None:
+        matches=[]
+        for entry in STATE.iterdir():
+            if re.fullmatch(r"[0-9a-f]{32}",entry.name):
+                item=record(entry.name)
+                if item and item["backend"]=="local" and item["phase"]=="ready":
+                    matches.append(entry.name)
+        require(len(matches)==1,"Use list, then handoff WORKSPACE_ID for one running Local workspace.")
+        key=matches[0]
     loc(key)
     with lock(key):
         s=record(key)
         require(s,"Unknown local ID.")
         if a.command=="forget":
-            require(a.confirm==s["name"],"Supply the matching Cloud name with --confirm.")
+            require(a.confirm==s["name"],"Supply the matching box name with --confirm.")
             shutil.rmtree(loc(key))
-            print("Removed local metadata and keys only. Cloud resources were not changed.")
+            print("Removed local metadata and keys only. The VM was not changed.")
             return
         cfg=settings()
         cfg["context"]=s["context"]
         login(cfg)
         if a.command=="remove":
-            require(a.confirm==s["name"],"Supply the matching Cloud name with --confirm.")
+            require(a.confirm==s["name"],"Supply the matching box name with --confirm.")
             destroy(cfg,s)
             return
         require(s["phase"]=="ready" and inspect(cfg,s)=="running","Start the workspace in Orca first.")
+        if a.command=="handoff":
+            require(s["backend"]=="local","Choose the workspace ID of a BoxLite Local VM.")
+            return handoff(s)
+        require(s["backend"]=="cloud","Public links are Cloud-only. A local VM is never published automatically.")
         require(1024<=a.port<=65535,"Choose a web port between 1024 and 65535.")
         if a.command=="revoke":
             cli(cfg,"network","tunnel","--revoke",s["id"],str(a.port))
@@ -634,13 +820,21 @@ def main():
     sub=parser.add_subparsers(dest="command",required=True)
     inst=sub.add_parser("install",help="Check prerequisites and install the per-user helper without starting a VM")
     inst.add_argument("--context",default="app")
+    inst.add_argument("--enable-cloud",action="store_true",
+                      help="Also allow fresh, billable Cloud workspaces without a handoff")
     inst.add_argument("--agents",choices=("none","claude","codex","both"),default="none")
     inst.add_argument("--idle",type=int,choices=(15,30,60,120,240),default=60,help="Idle stop after N minutes")
     inst.add_argument("--checkpoint",default="",help="Start from this prepared cloud checkpoint, inheriting its settings")
-    sub.add_parser("doctor",help="Check saved login and tools. No VM created")
+    sub.add_parser("doctor",help="Check local tools or Cloud login without creating VMs").add_argument("--cloud",action="store_true")
+    ap=sub.add_parser("approve",help="Authorize the next Cloud creation from this exact handoff for 30 minutes")
+    ap.add_argument("branch")
+    ap.add_argument("commit")
+    ap.add_argument("--accept-billing",action="store_true")
+    sub.add_parser("cancel",help="Cancel a handoff without deleting the branch").add_argument("branch")
     sub.add_parser("list",help="Show local ownership records")
     for cmd in ("allow-snapshot","deny-snapshot"):
         sub.add_parser(cmd).add_argument("path")
+    sub.add_parser("handoff",help="Save a committed Local workspace to a new host branch. No Cloud upload.").add_argument("local_id",nargs="?")
     for cmd in ("preview","revoke","remove","forget","proxy"):
         add=sub.add_parser(cmd)
         add.add_argument("local_id")
@@ -649,18 +843,21 @@ def main():
         if cmd=="preview":
             add.add_argument("--public",action="store_true")
         if cmd in ("remove","forget"):
-            add.add_argument("--confirm",required=True,help="Exact Cloud box name from list")
+            add.add_argument("--confirm",required=True,help="Exact box name from list")
     for cmd in MODES:
-        sub.add_parser(cmd,help="Run by Orca")
+        sub.add_parser(cmd,help="Run by Orca").add_argument("--target",choices=("local","cloud"),required=True)
     a=parser.parse_args()
     if a.command=="install":
         install(a)
     elif a.command=="doctor":
-        check(settings())
+        cfg=settings()
+        check(cfg if a.cloud else local_config(cfg))
         for name in ("bridge.py","run"):
             private(ROOT/name)
         require((ROOT/"bridge.py").read_bytes()==Path(__file__).read_bytes(),
                 "Helper was updated. Re-run install from the desired release.")
+    elif a.command in ("approve","cancel"):
+        approve(a)
     elif a.command=="list":
         listing()
     elif a.command in ("allow-snapshot","deny-snapshot"):
@@ -668,7 +865,7 @@ def main():
     elif a.command=="proxy":
         proxy(a.local_id)
     elif a.command in MODES:
-        value=request(a.command)
+        value=request(a.command,a.target)
         if value:
             print(json.dumps(value,ensure_ascii=True,separators=(",",":")),flush=True)
     else:
@@ -682,7 +879,7 @@ if __name__=="__main__":
     try:
         main()
     except KeyboardInterrupt:
-        log("Interrupted. Verify any pending VM in the Cloud console.")
+        log("Interrupted. Verify any pending VM in the original BoxLite context.")
         sys.exit(130)
     except Error as exc:
         log(str(exc))

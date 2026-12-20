@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "boxlite-local",
+  "name": "BoxLite Local",
+  "description": "Run on this computer with BoxLite embedded. No Cloud account. Choose a committed base. Local disks remain until destroyed.",
+  "checkoutMode": "provisioned-root",
+  "create": "/bin/sh \"$HOME/.local/share/boxlite-orca-v3/run\" create --target local",
+  "suspend": "/bin/sh \"$HOME/.local/share/boxlite-orca-v3/run\" suspend --target local",
+  "resume": "/bin/sh \"$HOME/.local/share/boxlite-orca-v3/run\" resume --target local",
+  "destroy": "/bin/sh \"$HOME/.local/share/boxlite-orca-v3/run\" destroy --target local"
+}

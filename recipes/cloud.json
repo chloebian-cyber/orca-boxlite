@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "boxlite-cloud",
   "name": "BoxLite Cloud",
-  "description": "One billable microVM per workspace. Run the setup helper first. Default source is a public GitHub commit. Suspend stops processes and keeps disk. Destroy deletes all remote changes.",
+  "description": "Billable. Choose an approved handoff branch or explicitly enable direct Cloud. Only committed files transfer. Destroy deletes this VM.",
   "checkoutMode": "provisioned-root",
-  "create": "/bin/sh \"$HOME/.local/share/boxlite-orca/run\" create",
-  "suspend": "/bin/sh \"$HOME/.local/share/boxlite-orca/run\" suspend",
-  "resume": "/bin/sh \"$HOME/.local/share/boxlite-orca/run\" resume",
-  "destroy": "/bin/sh \"$HOME/.local/share/boxlite-orca/run\" destroy"
+  "create": "/bin/sh \"$HOME/.local/share/boxlite-orca-v3/run\" create --target cloud",
+  "suspend": "/bin/sh \"$HOME/.local/share/boxlite-orca-v3/run\" suspend --target cloud",
+  "resume": "/bin/sh \"$HOME/.local/share/boxlite-orca-v3/run\" resume --target cloud",
+  "destroy": "/bin/sh \"$HOME/.local/share/boxlite-orca-v3/run\" destroy --target cloud"
 }

@@ -29,10 +29,65 @@ class Plugin(unittest.TestCase):
         self.assertEqual(manifest["manifestVersion"],2)
         self.assertEqual(manifest["execution"],"declarative")
         self.assertEqual(manifest["version"],b.VERSION)
-        recipe=json.loads((BASE/manifest["contributes"]["vmRecipes"][0]["path"]).read_text())
-        self.assertEqual(recipe["checkoutMode"],"provisioned-root")
-        for mode in b.MODES:
-            self.assertEqual(recipe[mode],'/bin/sh "$HOME/.local/share/boxlite-orca/run" '+mode)
+        paths=[r["path"] for r in manifest["contributes"]["vmRecipes"]]
+        self.assertEqual(paths,["recipes/local.json","recipes/cloud.json"])
+        for path in paths:
+            recipe=json.loads((BASE/path).read_text())
+            self.assertEqual(recipe["checkoutMode"],"provisioned-root")
+            kind=Path(path).stem
+            self.assertEqual(recipe["id"],"boxlite-"+kind)
+            for mode in b.MODES:
+                self.assertEqual(recipe[mode],'/bin/sh "$HOME/.local/share/boxlite-orca-v3/run" '+mode+' --target '+kind)
+
+    def test_embedded_has_private_home(self):
+        cfg=b.local_config({"cli":"boxlite","context":"app","checkpoint":"private"})
+        self.assertEqual(cfg["checkpoint"],"")
+        args=b.command(cfg,"list")
+        self.assertEqual(args,["boxlite","--home",str(self.root/"runtime"),"--context","embedded","list"])
+        (self.root/"runtime"/"credentials.toml").write_text("")
+        with self.assertRaisesRegex(b.Error,"credentials"):
+            b.command(cfg,"list")
+
+    def test_embedded_must_be_local(self):
+        with patch.object(b,"cli",return_value="embedded *     https://api.boxlite.ai"):
+            with self.assertRaisesRegex(b.Error,"embedded runtime"):
+                b.login({"context":"embedded"})
+        with patch.object(b,"cli",return_value="embedded *     embedded"):
+            b.login({"context":"embedded"})
+
+    def test_approval_expiry_and_replay(self):
+        t="boxlite/handoff-"+"9"*16
+        plan={"repo":str(self.root),"transfer":t,"head":"a"*40}
+        cfg={"context":"app","checkpoint":""}
+        a={"branch":t,"head":plan["head"],"source":b.identity(self.root),
+           "context":"app","status":"approved","expires":b.time.time()-1}
+        b.write(b.ticket(t),a)
+        with self.assertRaisesRegex(b.Error,"expired"):
+            b.consume(cfg,plan)
+        a["expires"]=b.time.time()+100
+        b.write(b.ticket(t),a)
+        with self.assertRaisesRegex(b.Error,"settings changed"):
+            b.consume(dict(cfg,context="other"),plan)
+        with self.assertRaisesRegex(b.Error,"mismatch"):
+            b.consume(cfg,dict(plan,repo=str(self.state)))
+        with patch.object(b,"pinned"):
+            b.consume(cfg,plan)
+        with self.assertRaisesRegex(b.Error,"already used"):
+            b.consume(cfg,plan)
+
+    def test_handoff_rejects_changed_branch(self):
+        with patch.object(b,"git",return_value=b"b"*40):
+            with self.assertRaisesRegex(b.Error,"branch changed"):
+                b.pinned(self.root,"boxlite/handoff-"+"5"*16,"a"*40)
+        for value in ("../file","boxlite/handoff-..","boxlite/handoff-"+"5"*15):
+            with self.assertRaisesRegex(b.Error,"branch"):
+                b.ticket(value)
+
+    def test_target_required(self):
+        p=subprocess.run([sys.executable,"-I",str(BASE/"boxlite_orca.py"),"create"],
+                         env={**b.ENV,"HOME":str(self.root)},capture_output=True)
+        self.assertEqual(p.returncode,2)
+        self.assertIn(b"--target",p.stderr)
 
     def test_sanitize(self):
         for bad in ["https://user:secret@github.com/t/p","https://github.com.evil.example/a/b",
@@ -107,4 +162,4 @@ class Plugin(unittest.TestCase):
             buffer=__import__("io").BytesIO(b'{"mode":"destroy","instanceId":"another","schemaVersion":1}')
         with patch.dict(os.environ,{"ORCA_VM_MODE":"destroy","ORCA_VM_INSTANCE_ID":"owner"}),patch.object(sys,"stdin",Data):
             with self.assertRaisesRegex(b.Error,"mismatch"):
-                b.request("destroy")
+                b.request("destroy","cloud")
